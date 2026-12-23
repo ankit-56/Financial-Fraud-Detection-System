@@ -1,0 +1,199 @@
+
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Model Explanation Report</title>
+        <style>
+            body { font-family: Arial, sans-serif; margin: 20px; }
+            h1, h2, h3 { color: #2c3e50; }
+            .container { max-width: 1200px; margin: 0 auto; }
+            .summary { margin-bottom: 30px; }
+            table { border-collapse: collapse; width: 100%; margin-bottom: 20px; }
+            th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+            th { background-color: #f2f2f2; }
+            tr:nth-child(even) { background-color: #f9f9f9; }
+            .explanation { margin-bottom: 40px; border: 1px solid #ddd; padding: 20px; border-radius: 5px; }
+            .explanation-header { display: flex; justify-content: space-between; margin-bottom: 20px; }
+            .explanation-images { display: flex; flex-wrap: wrap; gap: 20px; }
+            .explanation-image { max-width: 100%; }
+            .correct { color: green; }
+            .incorrect { color: red; }
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <h1>Model Explanation Report</h1>
+            
+            <div class="summary">
+                <h2>Global Feature Importance</h2>
+                <img src="shap_feature_importance.png" alt="SHAP Feature Importance" style="max-width: 100%;">
+                <img src="shap_mean_impact.png" alt="SHAP Mean Impact" style="max-width: 100%;">
+            </div>
+            
+            <h2>Individual Explanations</h2>
+            <table>
+                <tr>
+                    <th>Sample ID</th>
+                    <th>True Label</th>
+                    <th>Predicted Label</th>
+                    <th>Probability</th>
+                    <th>Correct</th>
+                    <th>Type</th>
+                </tr>
+    
+                <tr>
+                    <td>559</td>
+                    <td>Normal</td>
+                    <td>Fraud</td>
+                    <td>0.9019</td>
+                    <td class="incorrect">False</td>
+                    <td>False Positive</td>
+                </tr>
+        
+                <tr>
+                    <td>253</td>
+                    <td>Normal</td>
+                    <td>Fraud</td>
+                    <td>0.6881</td>
+                    <td class="incorrect">False</td>
+                    <td>False Positive</td>
+                </tr>
+        
+                <tr>
+                    <td>349</td>
+                    <td>Fraud</td>
+                    <td>Normal</td>
+                    <td>0.0017</td>
+                    <td class="incorrect">False</td>
+                    <td>False Negative</td>
+                </tr>
+        
+                <tr>
+                    <td>207</td>
+                    <td>Fraud</td>
+                    <td>Normal</td>
+                    <td>0.0024</td>
+                    <td class="incorrect">False</td>
+                    <td>False Negative</td>
+                </tr>
+        
+                <tr>
+                    <td>1000</td>
+                    <td>Normal</td>
+                    <td>Normal</td>
+                    <td>0.0038</td>
+                    <td class="correct">True</td>
+                    <td>True Negative</td>
+                </tr>
+        
+            </table>
+    
+            <div class="explanation">
+                <div class="explanation-header">
+                    <h3>Sample 559 (False Positive)</h3>
+                    <div>
+                        <p>True Label: Normal</p>
+                        <p>Predicted Label: Fraud (0.9019)</p>
+                    </div>
+                </div>
+                
+                <div class="explanation-images">
+                    <div>
+                        <h4>SHAP Explanation</h4>
+                        <img src="sample_559/shap_explanation.png" alt="SHAP Explanation" class="explanation-image">
+                    </div>
+                    <div>
+                        <h4>LIME Explanation</h4>
+                        <img src="sample_559/lime_sample_559.png" alt="LIME Explanation" class="explanation-image">
+                    </div>
+                </div>
+            </div>
+        
+            <div class="explanation">
+                <div class="explanation-header">
+                    <h3>Sample 253 (False Positive)</h3>
+                    <div>
+                        <p>True Label: Normal</p>
+                        <p>Predicted Label: Fraud (0.6881)</p>
+                    </div>
+                </div>
+                
+                <div class="explanation-images">
+                    <div>
+                        <h4>SHAP Explanation</h4>
+                        <img src="sample_253/shap_explanation.png" alt="SHAP Explanation" class="explanation-image">
+                    </div>
+                    <div>
+                        <h4>LIME Explanation</h4>
+                        <img src="sample_253/lime_sample_253.png" alt="LIME Explanation" class="explanation-image">
+                    </div>
+                </div>
+            </div>
+        
+            <div class="explanation">
+                <div class="explanation-header">
+                    <h3>Sample 349 (False Negative)</h3>
+                    <div>
+                        <p>True Label: Fraud</p>
+                        <p>Predicted Label: Normal (0.0017)</p>
+                    </div>
+                </div>
+                
+                <div class="explanation-images">
+                    <div>
+                        <h4>SHAP Explanation</h4>
+                        <img src="sample_349/shap_explanation.png" alt="SHAP Explanation" class="explanation-image">
+                    </div>
+                    <div>
+                        <h4>LIME Explanation</h4>
+                        <img src="sample_349/lime_sample_349.png" alt="LIME Explanation" class="explanation-image">
+                    </div>
+                </div>
+            </div>
+        
+            <div class="explanation">
+                <div class="explanation-header">
+                    <h3>Sample 207 (False Negative)</h3>
+                    <div>
+                        <p>True Label: Fraud</p>
+                        <p>Predicted Label: Normal (0.0024)</p>
+                    </div>
+                </div>
+                
+                <div class="explanation-images">
+                    <div>
+                        <h4>SHAP Explanation</h4>
+                        <img src="sample_207/shap_explanation.png" alt="SHAP Explanation" class="explanation-image">
+                    </div>
+                    <div>
+                        <h4>LIME Explanation</h4>
+                        <img src="sample_207/lime_sample_207.png" alt="LIME Explanation" class="explanation-image">
+                    </div>
+                </div>
+            </div>
+        
+            <div class="explanation">
+                <div class="explanation-header">
+                    <h3>Sample 1000 (True Negative)</h3>
+                    <div>
+                        <p>True Label: Normal</p>
+                        <p>Predicted Label: Normal (0.0038)</p>
+                    </div>
+                </div>
+                
+                <div class="explanation-images">
+                    <div>
+                        <h4>SHAP Explanation</h4>
+                        <img src="sample_1000/shap_explanation.png" alt="SHAP Explanation" class="explanation-image">
+                    </div>
+                    <div>
+                        <h4>LIME Explanation</h4>
+                        <img src="sample_1000/lime_sample_1000.png" alt="LIME Explanation" class="explanation-image">
+                    </div>
+                </div>
+            </div>
+        
+        </div>
+    </body>
+    </html>
+    

@@ -1,0 +1,17 @@
+merchant
+category
+amt
+hour
+day
+day_of_week
+month
+time_diff
+customer_avg_amt
+customer_std_amt
+customer_max_amt
+amt_to_avg_ratio
+is_high_value
+merchant_fraud_rate
+merchant_trans_count
+category_fraud_rate
+category_trans_count
