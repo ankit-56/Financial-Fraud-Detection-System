@@ -37,3 +37,7 @@ Thumbs.db
 # Large model files
 models/*.pkl
 models/models/*.pkl
+
+# Runtime security audit logs
+logs/
+*.jsonl

@@ -1,36 +1,27 @@
-# Financial Fraud Detection Dashboard
+# Secure Financial Transaction Fraud Detection and Monitoring System — Dashboard
 
-This dashboard provides an interactive interface for exploring and explaining financial fraud detection models.
-
-## Features
-
-- **Model Performance Evaluation**: Compare different models using metrics like precision, recall, F1-score, and AUC-ROC
-- **Transaction Explanation**: Understand why specific transactions were flagged as fraudulent using SHAP and LIME
-- **Live Monitoring**: Simulate a stream of transactions and monitor fraud alerts in real-time
-- **Visualizations**: Interactive plots for model performance and explanations
+Interactive Streamlit interface for leakage-free fraud detection, hybrid rules, SHAP/LIME explainability, prototype replay monitoring, and **RBI-aligned security controls (prototype only — NOT approved or certified by the Reserve Bank of India)**.
 
 ## Running the Dashboard
-
-To run the dashboard, execute the following command from the project root directory:
 
 ```bash
 streamlit run dashboard/app.py
 ```
 
-## Dashboard Pages
+## Pages
 
-1. **Home**: Overview of the project and dataset
-2. **Model Performance**: Detailed evaluation of model performance with interactive visualizations
-3. **Transaction Explanation**: Explainable AI tools to understand individual predictions
-4. **Live Monitoring**: Simulated transaction stream with real-time fraud detection
+1. **Home**: Temporal train/validation/test split summary, honest validation vs. held-out test metrics (`models/metrics_summary.json`), and deposit/withdrawal distributions.
+2. **Model Performance**: Test-set evaluation using **validation-selected thresholds & ensemble weights**, confusion matrix, ROC/PR curves, feature importance, and SHAP summary.
+3. **Transaction Explanation**: Individual SHAP waterfall, LIME plot, **hybrid rule engine verdict (`R01`–`R06`)**, and RBAC + 2FA-gated PII masking.
+4. **Monitoring Prototype (Replay)**: Explicitly labeled **prototype replay** of held-out test transactions (NOT a live banking feed).
+5. **RBI Security & Compliance Monitoring**:
+   - **2FA Simulation** (local HMAC-SHA256 6-digit OTP with replay protection and lockout)
+   - **RBAC** role-permission matrix & live enforcement tester
+   - **Data Masking** preview (account IDs & balances masked by default)
+   - **Rate Limiting** sliding-window quota monitor
+   - **Tamper-Evident Audit Logs** (SHA-256 hash-chained JSONL with integrity verifier)
+   - **Hybrid Fraud Rules** breakdown
 
-## Usage Instructions
+## Disclaimer
 
-1. First, load the data using the button in the sidebar
-2. Load the trained models using the button in the sidebar
-3. Navigate between pages using the sidebar menu
-4. Explore different models and their explanations
-
-## Requirements
-
-All required packages are listed in the project's `requirements.txt` file.
+This dashboard implements illustrative, educational security controls aligned with common banking cyber-security principles. It is **NOT** approved, audited, or certified by the Reserve Bank of India (RBI).

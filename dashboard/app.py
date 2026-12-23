@@ -1,730 +1,735 @@
 """
-Streamlit dashboard for financial fraud detection with explainable AI.
+Streamlit Dashboard for the
+Secure Financial Transaction Fraud Detection and Monitoring System.
+
+NOTE:
+- Monitoring page is explicitly a PROTOTYPE replay of held-out test records
+  (NOT a live production banking feed).
+- Security controls (2FA simulation, RBAC, audit logs, masking, rate limiting)
+  are RBI-aligned educational prototype controls and are NOT approved or
+  certified by the Reserve Bank of India (RBI).
 """
 
-import streamlit as st
-import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
-import seaborn as sns
-import plotly.express as px
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
+import json
 import os
 import sys
 import joblib
-import shap
-import lime
 import lime.lime_tabular
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import shap
+import streamlit as st
+from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score, average_precision_score
 
-# Add parent directory to path
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Add project root & src to path
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.append(PROJECT_ROOT)
 
-# Import project modules
-from src.data.preprocess import preprocess_data
-from src.models.explainability import explain_with_shap, explain_with_lime, explain_prediction
+from src.models.rules_engine import RULE_DEFINITIONS, evaluate_batch_rules, evaluate_transaction_rules
+from src.security.rbi_security import (
+    DEFAULT_RATE_LIMITS,
+    PERMISSIONS,
+    RBI_COMPLIANCE_DISCLAIMER,
+    AuditLogger,
+    RBACManager,
+    RateLimiter,
+    Role,
+    TwoFactorSimulator,
+    mask_account,
+    mask_dataframe,
+)
 from src.visualization.visualization import (
-    create_interactive_roc_curve, create_interactive_precision_recall_curve,
-    create_interactive_confusion_matrix, create_interactive_feature_importance
+    create_interactive_confusion_matrix,
+    create_interactive_feature_importance,
+    create_interactive_precision_recall_curve,
+    create_interactive_roc_curve,
 )
 
-# Set page config
+APP_TITLE = "Secure Financial Transaction Fraud Detection and Monitoring System"
+
 st.set_page_config(
-    page_title="Financial Fraud Detection Dashboard",
-    page_icon="💰",
+    page_title=APP_TITLE,
+    page_icon="🛡️",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
-# Define paths
-DATA_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
-                        "Synthetic_Financial_datasets_log.csv")
-PROCESSED_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
-                           "data", "processed")
-MODEL_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
-                        "models")
+PROCESSED_DIR = os.path.join(PROJECT_ROOT, "data", "processed")
+MODEL_DIR = os.path.join(PROJECT_ROOT, "models")
+AUDIT_LOG_PATH = os.path.join(PROJECT_ROOT, "logs", "audit_log.jsonl")
 
-# Function to load data
+
+# ---------------------------------------------------------------------------
+# Cached Data / Model / Security Service Loaders
+# ---------------------------------------------------------------------------
+
 @st.cache_data
 def load_data():
-    """Load and preprocess the data."""
-    if os.path.exists(os.path.join(PROCESSED_DIR, "X_test.npy")):
-        # Load preprocessed data
-        X_train = np.load(os.path.join(PROCESSED_DIR, "X_train.npy"))
-        X_test = np.load(os.path.join(PROCESSED_DIR, "X_test.npy"))
-        y_train = np.load(os.path.join(PROCESSED_DIR, "y_train.npy"))
-        y_test = np.load(os.path.join(PROCESSED_DIR, "y_test.npy"))
-        
-        # Load feature names
-        with open(os.path.join(PROCESSED_DIR, "feature_names.txt"), "r") as f:
-            feature_names = f.read().splitlines()
-        
-        return X_train, X_test, y_train, y_test, feature_names
-    else:
-        # Preprocess data
-        X_train, X_test, y_train, y_test, preprocessor, feature_names = preprocess_data(
-            DATA_PATH, output_dir=PROCESSED_DIR
-        )
-        return X_train, X_test, y_train, y_test, feature_names
+    """Load preprocessed temporal splits and raw feature metadata snapshots."""
+    X_train = np.load(os.path.join(PROCESSED_DIR, "X_train.npy"))
+    X_val = np.load(os.path.join(PROCESSED_DIR, "X_val.npy"))
+    X_test = np.load(os.path.join(PROCESSED_DIR, "X_test.npy"))
+    y_train = np.load(os.path.join(PROCESSED_DIR, "y_train.npy"))
+    y_val = np.load(os.path.join(PROCESSED_DIR, "y_val.npy"))
+    y_test = np.load(os.path.join(PROCESSED_DIR, "y_test.npy"))
 
-# Function to load models
+    with open(os.path.join(PROCESSED_DIR, "feature_names.txt"), "r", encoding="utf-8") as f:
+        feature_names = f.read().splitlines()
+
+    split_summary = {}
+    summary_path = os.path.join(PROCESSED_DIR, "split_summary.json")
+    if os.path.exists(summary_path):
+        with open(summary_path, "r", encoding="utf-8") as f:
+            split_summary = json.load(f)
+
+    test_raw_path = os.path.join(PROCESSED_DIR, "test_raw_features.csv")
+    test_raw_df = pd.read_csv(test_raw_path) if os.path.exists(test_raw_path) else pd.DataFrame()
+
+    return X_train, X_val, X_test, y_train, y_val, y_test, feature_names, split_summary, test_raw_df
+
+
 @st.cache_resource
 def load_models():
-    """Load trained models."""
+    """Load trained model checkpoints and metrics summary."""
     models = {}
-    model_files = ["random_forest", "xgboost", "lightgbm", "ensemble", "logistic_regression"]
-    
+    model_files = ["logistic_regression", "random_forest", "xgboost", "lightgbm", "ensemble"]
     for model_file in model_files:
-        try:
-            model_path = os.path.join(MODEL_DIR, "models", f"{model_file}.pkl")
-            if os.path.exists(model_path):
+        model_path = os.path.join(MODEL_DIR, "models", f"{model_file}.pkl")
+        if os.path.exists(model_path):
+            try:
                 model_dict = joblib.load(model_path)
-                # Ensure model has the expected structure
-                if 'model' in model_dict:
+                if "model" in model_dict:
                     models[model_file] = model_dict
-                    print(f"Successfully loaded {model_file} model")
-                else:
-                    print(f"Warning: {model_file} model has unexpected structure")
-        except Exception as e:
-            print(f"Error loading {model_file} model: {str(e)}")
-    
-    return models
+            except Exception as e:
+                print(f"Error loading {model_file}: {e}")
 
-# Function to make predictions
-def make_predictions(model, X, model_dict=None):
-    """Make predictions using the selected model."""
-    # Get the threshold from model metadata if available
-    threshold = 0.5  # Default threshold
-    if model_dict and 'metadata' in model_dict and 'threshold' in model_dict['metadata']:
-        threshold = model_dict['metadata']['threshold']
-        st.info(f"Using optimized threshold: {threshold:.4f}")
-    else:
-        # For imbalanced datasets, a lower threshold is often better
-        threshold = 0.01
-        st.warning(f"No threshold found in model metadata. Using default threshold for imbalanced data: {threshold:.4f}")
-    
+    metrics_summary = {}
+    metrics_path = os.path.join(MODEL_DIR, "metrics_summary.json")
+    if os.path.exists(metrics_path):
+        with open(metrics_path, "r", encoding="utf-8") as f:
+            metrics_summary = json.load(f)
+
+    return models, metrics_summary
+
+
+@st.cache_resource
+def get_security_services():
+    """Initialize shared prototype security services (audit logger, RBAC, 2FA, rate limiter)."""
+    audit_logger = AuditLogger(AUDIT_LOG_PATH)
+    rbac = RBACManager(audit_logger=audit_logger)
+    tfa = TwoFactorSimulator(step_seconds=60, max_attempts=3, audit_logger=audit_logger)
+    limiter = RateLimiter(limits=DEFAULT_RATE_LIMITS, audit_logger=audit_logger)
+    return audit_logger, rbac, tfa, limiter
+
+
+# ---------------------------------------------------------------------------
+# Prediction & Explainability Helpers
+# ---------------------------------------------------------------------------
+
+def get_model_threshold(model_dict, default=0.5):
+    if model_dict and "metadata" in model_dict and "threshold" in model_dict["metadata"]:
+        return float(model_dict["metadata"]["threshold"])
+    return float(default)
+
+
+def predict_scores(model, X, model_dict=None):
+    """Compute probabilities and binary predictions using validation-selected threshold."""
+    threshold = get_model_threshold(model_dict)
     if isinstance(model, dict) and "models" in model:
-        # Ensemble model
-        models = model["models"]
-        weights = model["weights"]
-        
-        # Get predictions from each model
-        y_pred_probas = []
-        for m in models:
-            y_pred_proba = m.predict_proba(X)[:, 1]
-            y_pred_probas.append(y_pred_proba)
-        
-        # Weighted average of probabilities
-        y_pred_proba = np.zeros_like(y_pred_probas[0])
-        for i, weight in enumerate(weights):
-            y_pred_proba += weight * y_pred_probas[i]
-        
-        # Convert to binary predictions using the threshold
-        y_pred = (y_pred_proba >= threshold).astype(int)
+        probs = np.zeros(X.shape[0], dtype=float)
+        for m, w in zip(model["models"], model["weights"]):
+            probs += float(w) * m.predict_proba(X)[:, 1]
     else:
-        # Regular model
-        y_pred_proba = model.predict_proba(X)[:, 1]
-        y_pred = (y_pred_proba >= threshold).astype(int)
-    
-    return y_pred, y_pred_proba
+        probs = model.predict_proba(X)[:, 1]
+    preds = (probs >= threshold).astype(int)
+    return preds, probs, threshold
 
-# Function to create metrics
-def create_metrics(y_true, y_pred, y_pred_proba):
-    """Calculate and display metrics."""
-    from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_auc_score
-    
-    accuracy = accuracy_score(y_true, y_pred)
-    precision = precision_score(y_true, y_pred)
-    recall = recall_score(y_true, y_pred)
-    f1 = f1_score(y_true, y_pred)
-    auc_roc = roc_auc_score(y_true, y_pred_proba)
-    
-    col1, col2, col3, col4, col5 = st.columns(5)
-    col1.metric("Accuracy", f"{accuracy:.4f}")
-    col2.metric("Precision", f"{precision:.4f}")
-    col3.metric("Recall", f"{recall:.4f}")
-    col4.metric("F1 Score", f"{f1:.4f}")
-    col5.metric("AUC-ROC", f"{auc_roc:.4f}")
-    
-    return {
-        "accuracy": accuracy,
-        "precision": precision,
-        "recall": recall,
-        "f1_score": f1,
-        "auc_roc": auc_roc
-    }
 
-# Function to explain a transaction
-def explain_transaction(model, X, feature_names, transaction_idx):
-    """Explain a specific transaction."""
-    # Get the transaction
-    transaction = X[transaction_idx:transaction_idx+1]
-    
-    # Make prediction
-    if isinstance(model, dict) and "models" in model:
-        # Ensemble model
-        models = model["models"]
-        weights = model["weights"]
-        
-        # Get predictions from each model
-        y_pred_probas = []
-        for m in models:
-            y_pred_proba = m.predict_proba(transaction)[:, 1]
-            y_pred_probas.append(y_pred_proba)
-        
-        # Weighted average of probabilities
-        y_pred_proba = np.zeros_like(y_pred_probas[0])
-        for i, weight in enumerate(weights):
-            y_pred_proba += weight * y_pred_probas[i]
-        
-        # Convert to binary predictions
-        y_pred = (y_pred_proba >= 0.5).astype(int)
-        
-        # Use first model for explanation
-        model_for_explanation = models[0]
-    else:
-        # Regular model
-        y_pred_proba = model.predict_proba(transaction)[:, 1]
-        y_pred = (y_pred_proba >= 0.5).astype(int)
-        model_for_explanation = model
-    
-    # Display prediction
-    st.subheader("Prediction")
-    if y_pred[0] == 1:
-        st.error(f"Fraudulent Transaction (Probability: {y_pred_proba[0]:.4f})")
-    else:
-        st.success(f"Normal Transaction (Probability: {1-y_pred_proba[0]:.4f})")
-    
-    # SHAP explanation
-    st.subheader("SHAP Explanation")
-    
-    try:
-        # Create SHAP explainer with proper handling for different model types
-        if hasattr(model_for_explanation, 'predict_proba'):
-            # For scikit-learn models
-            explainer = shap.Explainer(model_for_explanation.predict_proba, X[:100])
-            shap_values = explainer(transaction)
-            
-            # Plot SHAP values
-            fig, ax = plt.subplots(figsize=(10, 6))
-            shap.plots.waterfall(shap_values[0, :, 1], show=False)
-            st.pyplot(fig)
-        elif str(type(model_for_explanation)).endswith("xgboost.sklearn.XGBClassifier'>"):
-            # For XGBoost models
-            explainer = shap.TreeExplainer(model_for_explanation)
-            shap_values = explainer(transaction)
-            
-            # Plot SHAP values
-            fig, ax = plt.subplots(figsize=(10, 6))
-            shap.plots.waterfall(shap_values[0], show=False)
-            st.pyplot(fig)
-        else:
-            # Fallback approach
-            st.warning("Using fallback SHAP explanation method")
-            explainer = shap.Explainer(model_for_explanation, X[:100])
-            shap_values = explainer(transaction)
-            
-            # Plot SHAP values
-            fig, ax = plt.subplots(figsize=(10, 6))
-            shap.plots.waterfall(shap_values[0], show=False)
-            st.pyplot(fig)
-    except Exception as e:
-        st.error(f"Error generating SHAP explanation: {str(e)}")
-        st.info("Displaying feature importance instead")
-        
-        # Display feature importance as fallback
-        if hasattr(model_for_explanation, 'feature_importances_'):
-            importances = model_for_explanation.feature_importances_
-            feature_imp = pd.DataFrame({
-                'Feature': feature_names,
-                'Importance': importances
-            }).sort_values('Importance', ascending=False)
-            
-            st.bar_chart(feature_imp.set_index('Feature'))
-    
-    # LIME explanation
-    st.subheader("LIME Explanation")
-    
-    # Create LIME explainer
-    lime_explainer = lime.lime_tabular.LimeTabularExplainer(
-        X,
-        feature_names=feature_names,
-        class_names=["Normal", "Fraud"],
-        mode="classification"
-    )
-    
-    # Generate explanation
-    lime_exp = lime_explainer.explain_instance(
-        transaction[0], 
-        model_for_explanation.predict_proba,
-        num_features=10
-    )
-    
-    # Plot LIME values
-    fig = lime_exp.as_pyplot_figure()
+def _get_shap_explainer(model_for_shap, X_bg):
+    model_type = str(type(model_for_shap))
+    if model_type.endswith("xgboost.sklearn.XGBClassifier'>") or model_type.endswith("lightgbm.sklearn.LGBMClassifier'>"):
+        return shap.TreeExplainer(model_for_shap)
+    if hasattr(model_for_shap, "predict_proba"):
+        return shap.Explainer(model_for_shap.predict_proba, X_bg)
+    return shap.Explainer(model_for_shap, X_bg)
+
+
+def render_shap_waterfall(model, X_bg, transaction, figsize=(9, 4.5)):
+    """Render a single-transaction SHAP waterfall handling binary & multi-output models."""
+    model_for_shap = model["models"][0] if isinstance(model, dict) and "models" in model else model
+    explainer = _get_shap_explainer(model_for_shap, X_bg)
+    shap_values = explainer(transaction)
+    sv = shap_values[0, :, 1] if len(shap_values.values.shape) == 3 else shap_values[0]
+    fig, _ = plt.subplots(figsize=figsize)
+    shap.plots.waterfall(sv, show=False)
     st.pyplot(fig)
-    
-    # Feature values
-    st.subheader("Feature Values")
-    feature_df = pd.DataFrame({
-        "Feature": feature_names,
-        "Value": transaction[0]
-    })
-    st.dataframe(feature_df)
+    plt.close(fig)
 
-# Main function
+
+def render_metrics_row(y_true, y_pred, y_pred_proba):
+    col1, col2, col3, col4, col5, col6 = st.columns(6)
+    col1.metric("Accuracy", f"{accuracy_score(y_true, y_pred):.4f}")
+    col2.metric("Precision", f"{precision_score(y_true, y_pred, zero_division=0):.4f}")
+    col3.metric("Recall", f"{recall_score(y_true, y_pred, zero_division=0):.4f}")
+    col4.metric("F1 Score", f"{f1_score(y_true, y_pred, zero_division=0):.4f}")
+    col5.metric("AUC-ROC", f"{roc_auc_score(y_true, y_pred_proba):.4f}")
+    col6.metric("PR-AUC", f"{average_precision_score(y_true, y_pred_proba):.4f}")
+
+
+# ---------------------------------------------------------------------------
+# Pages
+# ---------------------------------------------------------------------------
+
+def page_home(X_train, X_val, X_test, y_train, y_val, y_test, split_summary, metrics_summary, test_raw_df):
+    st.title(APP_TITLE)
+    st.caption("Explainable AI + Hybrid Rules + Prototype RBI-Aligned Security Controls")
+    st.info(RBI_COMPLIANCE_DISCLAIMER)
+
+    st.markdown("""
+    This prototype demonstrates a **leakage-free financial fraud detection pipeline** covering
+    deposits, withdrawals, transfers, payments, and account behavior signals, combined with
+    post-hoc explainability (**SHAP & LIME**), deterministic rules, and **RBI-aligned security
+    controls (prototype only — not RBI-approved)**.
+    """)
+
+    # Temporal split overview
+    st.subheader("Leakage-Free Temporal Data Split")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Train Split (60%)", f"{len(y_train):,}", f"{int(y_train.sum())} fraud ({y_train.mean():.2%})")
+    c2.metric("Validation Split (20%)", f"{len(y_val):,}", f"{int(y_val.sum())} fraud ({y_val.mean():.2%})")
+    c3.metric("Test Split (20%, Held-Out)", f"{len(y_test):,}", f"{int(y_test.sum())} fraud ({y_test.mean():.2%})")
+    c4.metric("Causal Features", f"{X_train.shape[1]}", "Pre-tx only")
+
+    if split_summary and "splits" in split_summary:
+        rows = []
+        for name, info in split_summary["splits"].items():
+            rows.append({
+                "Split": name.upper(),
+                "Rows": info["rows"],
+                "Fraud": info["fraud"],
+                "Fraud Rate": f"{info['fraud_rate']:.2%}",
+                "Start Time": info["start_time"],
+                "End Time": info["end_time"],
+            })
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    # Validation vs Test Metrics Summary
+    st.subheader("Validation vs. Held-Out Test Performance")
+    if metrics_summary and "models" in metrics_summary:
+        m_rows = []
+        for name, info in metrics_summary["models"].items():
+            vm = info["val_metrics"]
+            tm = info["test_metrics"]
+            m_rows.append({
+                "Model": name,
+                "Threshold (Val-Tuned)": round(info["threshold"], 4),
+                "Val F1": round(vm["f1_score"], 4),
+                "Val PR-AUC": round(vm["avg_precision"], 4),
+                "Test Precision": round(tm["precision"], 4),
+                "Test Recall": round(tm["recall"], 4),
+                "Test F1": round(tm["f1_score"], 4),
+                "Test AUC-ROC": round(tm["auc_roc"], 4),
+                "Test PR-AUC": round(tm["avg_precision"], 4),
+            })
+        st.dataframe(pd.DataFrame(m_rows), use_container_width=True, hide_index=True)
+        st.caption(
+            "All decision thresholds, Optuna hyperparameters, and ensemble weights were selected "
+            "strictly on the **validation** split and evaluated once on the held-out **test** split."
+        )
+    else:
+        st.warning("No `models/metrics_summary.json` found. Run `src/models/train_model.py` first.")
+
+    # Class & Transaction Type Distributions
+    st.subheader("Dataset Distributions")
+    col1, col2 = st.columns(2)
+    with col1:
+        dist_df = pd.DataFrame({
+            "Split": ["Train", "Train", "Val", "Val", "Test", "Test"],
+            "Class": ["Normal", "Fraud"] * 3,
+            "Count": [
+                int((y_train == 0).sum()), int((y_train == 1).sum()),
+                int((y_val == 0).sum()), int((y_val == 1).sum()),
+                int((y_test == 0).sum()), int((y_test == 1).sum()),
+            ],
+        })
+        st.plotly_chart(px.bar(dist_df, x="Split", y="Count", color="Class", barmode="group", title="Class Distribution by Temporal Split"), use_container_width=True)
+    with col2:
+        if not test_raw_df.empty and "transaction_type" in test_raw_df.columns:
+            tx_counts = test_raw_df["transaction_type"].value_counts().reset_index()
+            tx_counts.columns = ["Transaction Type", "Count"]
+            st.plotly_chart(px.bar(tx_counts, x="Transaction Type", y="Count", title="Test Window Deposit / Withdrawal / Transfer Mix"), use_container_width=True)
+
+
+def page_model_performance(X_test, y_test, feature_names, models, metrics_summary, actor_user, role, rbac):
+    st.title("Model Performance (Validation-Tuned, Held-Out Test Evaluation)")
+    allowed, msg = rbac.check_access(actor_user, role, "view_model_metrics", "model_performance", st.session_state.get("mfa_verified", False))
+    if not allowed:
+        st.error(msg)
+        return
+
+    model_name = st.selectbox("Select Model", list(models.keys()))
+    model_dict = models[model_name]
+    model = model_dict["model"]
+
+    y_pred, y_pred_proba, threshold = predict_scores(model, X_test, model_dict)
+    st.info(f"Using **validation-selected threshold**: `{threshold:.4f}` (test set was never used to choose thresholds or ensemble weights).")
+    if model_name == "ensemble" and "weights" in model_dict.get("metadata", {}):
+        weights = [round(w, 2) for w in model_dict["metadata"]["weights"]]
+        members = model_dict["metadata"].get("member_models", ["random_forest", "xgboost", "lightgbm"])
+        st.caption(f"Ensemble weights (tuned on validation PR-AUC): {dict(zip(members, weights))}")
+
+    st.subheader("Held-Out Test Metrics")
+    render_metrics_row(y_test, y_pred, y_pred_proba)
+
+    if model_name in metrics_summary.get("models", {}):
+        vm = metrics_summary["models"][model_name]["val_metrics"]
+        tm = metrics_summary["models"][model_name]["test_metrics"]
+        cmp_df = pd.DataFrame([
+            {"Split": "Validation (Tuning)", "Accuracy": vm["accuracy"], "Precision": vm["precision"], "Recall": vm["recall"], "F1": vm["f1_score"], "AUC-ROC": vm["auc_roc"], "PR-AUC": vm["avg_precision"]},
+            {"Split": "Test (Held-Out)", "Accuracy": tm["accuracy"], "Precision": tm["precision"], "Recall": tm["recall"], "F1": tm["f1_score"], "AUC-ROC": tm["auc_roc"], "PR-AUC": tm["avg_precision"]},
+        ])
+        st.dataframe(cmp_df, use_container_width=True, hide_index=True)
+
+    st.subheader("Confusion Matrix (Test Set)")
+    st.plotly_chart(create_interactive_confusion_matrix(y_test, y_pred, model_name), use_container_width=True)
+
+    col1, col2 = st.columns(2)
+    with col1:
+        st.plotly_chart(create_interactive_roc_curve(y_test, y_pred_proba, model_name), use_container_width=True)
+    with col2:
+        st.plotly_chart(create_interactive_precision_recall_curve(y_test, y_pred_proba, model_name), use_container_width=True)
+
+    st.subheader("Feature Importance")
+    target_model = model["models"][0] if isinstance(model, dict) and "models" in model else model
+    label_suffix = f"{model_name} (first member)" if isinstance(model, dict) and "models" in model else model_name
+    if hasattr(target_model, "feature_importances_"):
+        st.plotly_chart(create_interactive_feature_importance(feature_names, target_model.feature_importances_, label_suffix), use_container_width=True)
+    elif hasattr(target_model, "coef_"):
+        st.plotly_chart(create_interactive_feature_importance(feature_names, np.abs(target_model.coef_[0]), label_suffix), use_container_width=True)
+
+    st.subheader("SHAP Global Summary (Sample of 100 Test Rows)")
+    if st.button("Generate SHAP Summary"):
+        with st.spinner("Computing SHAP summary..."):
+            try:
+                sample_idx = np.random.default_rng(42).choice(X_test.shape[0], min(100, X_test.shape[0]), replace=False)
+                X_sample = X_test[sample_idx]
+                explainer = _get_shap_explainer(target_model, X_sample[:15])
+                sv = explainer(X_sample)
+                sv_plot = sv[:, :, 1] if len(sv.values.shape) == 3 else sv
+                fig, _ = plt.subplots(figsize=(10, 7))
+                shap.summary_plot(sv_plot, X_sample, feature_names=feature_names, show=False)
+                st.pyplot(fig)
+                plt.close(fig)
+            except Exception as e:
+                st.error(f"Could not generate SHAP summary: {e}")
+
+
+def page_transaction_explanation(X_test, y_test, feature_names, models, test_raw_df, actor_user, role, rbac, limiter):
+    st.title("Transaction Explanation (SHAP, LIME & Hybrid Rules)")
+    mfa_ok = st.session_state.get("mfa_verified", False)
+    allowed, msg = rbac.check_access(actor_user, role, "view_explanations", "transaction_explanation", mfa_ok)
+    if not allowed:
+        st.error(msg)
+        st.info("Switch role to `ANALYST`, `COMPLIANCE_OFFICER`, or `ADMIN` in the sidebar to inspect explanations.")
+        return
+
+    model_name = st.selectbox("Select Model", list(models.keys()))
+    model_dict = models[model_name]
+    model = model_dict["model"]
+
+    y_pred, y_pred_proba, threshold = predict_scores(model, X_test, model_dict)
+    st.caption(f"Validation-selected threshold: `{threshold:.4f}`")
+
+    categories = {
+        "Fraudulent (True Positive)": np.where((y_test == 1) & (y_pred == 1))[0],
+        "Normal (True Negative)": np.where((y_test == 0) & (y_pred == 0))[0],
+        "False Alarm (False Positive)": np.where((y_test == 0) & (y_pred == 1))[0],
+        "Missed Fraud (False Negative)": np.where((y_test == 1) & (y_pred == 0))[0],
+    }
+    tx_group = st.selectbox("Select Transaction Type", list(categories.keys()))
+    idxs = categories[tx_group]
+    if len(idxs) == 0:
+        st.warning(f"No transactions found in category '{tx_group}'.")
+        return
+
+    tx_idx = int(st.selectbox("Select Transaction Index (Test Split)", idxs))
+    ok_rate, rate_info = limiter.allow(actor_user, "scoring_query", role)
+    if not ok_rate:
+        st.error(f"Rate limit exceeded for scoring queries. Retry in {rate_info['retry_after_seconds']}s.")
+        return
+
+    # Reveal PII only when RBAC + 2FA permit
+    can_unmask = rbac.has_permission(role, "view_unmasked_pii") and mfa_ok
+    reveal_toggle = st.checkbox(
+        "Reveal unmasked account & balance (requires COMPLIANCE_OFFICER/ADMIN + verified 2FA simulation)",
+        value=False,
+        disabled=not can_unmask,
+    )
+
+    prob = float(y_pred_proba[tx_idx])
+    pred = int(y_pred[tx_idx])
+    actual = int(y_test[tx_idx])
+
+    col1, col2 = st.columns(2)
+    with col1:
+        st.subheader("ML Prediction")
+        if pred == 1:
+            st.error(f"Flagged as FRAUD (prob={prob:.4f}, threshold={threshold:.4f})")
+        else:
+            st.success(f"Classified as NORMAL (prob={prob:.4f}, threshold={threshold:.4f})")
+        st.write(f"**Actual Label:** {'Fraud' if actual == 1 else 'Normal'}")
+
+    with col2:
+        st.subheader("Hybrid Rule Engine Verdict")
+        if not test_raw_df.empty and tx_idx < len(test_raw_df):
+            raw_row = test_raw_df.iloc[tx_idx].to_dict()
+            rule_res = evaluate_transaction_rules(raw_row, prob, threshold)
+            st.write(f"**Composite Risk Score:** `{rule_res['risk_score']}/100` (`{rule_res['risk_level']}`)")
+            st.write(f"**Recommended Action:** `{rule_res['recommended_action']}`")
+            st.write(f"**Triggered Rules:** {', '.join(rule_res['triggered_rules']) if rule_res['triggered_rules'] else 'None'}")
+        else:
+            st.info("Raw metadata unavailable for rule evaluation.")
+
+    # Transaction details (masked by default)
+    if not test_raw_df.empty and tx_idx < len(test_raw_df):
+        st.subheader("Transaction Details (Masked by Default)")
+        one_df = test_raw_df.iloc[[tx_idx]][
+            [c for c in ["tx_id", "trans_date_trans_time", "cc_num", "transaction_type", "channel", "merchant", "category", "amt", "balance_before", "balance_drain_ratio", "tx_count_1h", "tx_count_24h"] if c in test_raw_df.columns]
+        ]
+        st.dataframe(mask_dataframe(one_df, reveal_sensitive=reveal_toggle), use_container_width=True, hide_index=True)
+
+    # SHAP & LIME
+    c1, c2 = st.columns(2)
+    with c1:
+        st.subheader("SHAP Local Waterfall")
+        try:
+            render_shap_waterfall(model, X_test[:50], X_test[tx_idx : tx_idx + 1])
+        except Exception as e:
+            st.warning(f"SHAP explanation error: {e}")
+
+    with c2:
+        st.subheader("LIME Local Explanation")
+        try:
+            model_for_lime = model["models"][0] if isinstance(model, dict) and "models" in model else model
+            lime_exp = lime.lime_tabular.LimeTabularExplainer(
+                X_test, feature_names=feature_names, class_names=["Normal", "Fraud"], mode="classification"
+            )
+            exp = lime_exp.explain_instance(X_test[tx_idx], model_for_lime.predict_proba, num_features=10)
+            fig = exp.as_pyplot_figure()
+            st.pyplot(fig)
+            plt.close(fig)
+        except Exception as e:
+            st.warning(f"LIME explanation error: {e}")
+
+
+def page_monitoring_prototype(X_test, y_test, models, test_raw_df, actor_user, role, rbac, limiter):
+    st.title("Monitoring Prototype (Held-Out Test Replay)")
+    st.warning(
+        "**Prototype Notice — NOT Live Monitoring:** This page replays chronological records "
+        "from the held-out **test split** to demonstrate alert triage, masking, and hybrid "
+        "ML + rule scoring. It is NOT connected to a live banking or payment switch."
+    )
+
+    mfa_ok = st.session_state.get("mfa_verified", False)
+    allowed, msg = rbac.check_access(actor_user, role, "view_masked_transactions", "monitoring_prototype", mfa_ok)
+    if not allowed:
+        st.error(msg)
+        return
+
+    model_name = st.selectbox("Select Model", list(models.keys()))
+    model_dict = models[model_name]
+    model = model_dict["model"]
+
+    batch_size = st.slider("Replay Window Size (most recent N test transactions)", 20, min(200, len(X_test)), 50)
+    start_pos = st.slider("Replay Window Start Offset", 0, max(0, len(X_test) - batch_size), max(0, len(X_test) - batch_size))
+    end_pos = start_pos + batch_size
+
+    ok_rate, rate_info = limiter.allow(actor_user, "scoring_query", role)
+    if not ok_rate:
+        st.error(f"Scoring query rate limit reached. Retry in {rate_info['retry_after_seconds']}s.")
+        return
+
+    X_slice = X_test[start_pos:end_pos]
+    y_slice = y_test[start_pos:end_pos]
+    y_pred, y_proba, threshold = predict_scores(model, X_slice, model_dict)
+
+    if not test_raw_df.empty:
+        raw_slice = test_raw_df.iloc[start_pos:end_pos].reset_index(drop=True)
+        rules_df = evaluate_batch_rules(raw_slice, y_proba, threshold)
+        can_unmask = rbac.has_permission(role, "view_unmasked_pii") and mfa_ok
+        display_df = pd.DataFrame({
+            "TX ID": raw_slice["tx_id"] if "tx_id" in raw_slice.columns else range(start_pos, end_pos),
+            "Timestamp": raw_slice["trans_date_trans_time"] if "trans_date_trans_time" in raw_slice.columns else "",
+            "Account": raw_slice["cc_num"].map(lambda x: x if can_unmask else mask_account(x)) if "cc_num" in raw_slice.columns else "****",
+            "Type": raw_slice["transaction_type"] if "transaction_type" in raw_slice.columns else "",
+            "Channel": raw_slice["channel"] if "channel" in raw_slice.columns else "",
+            "Amount": raw_slice["amt"] if "amt" in raw_slice.columns else 0.0,
+            "Actual": ["Fraud" if y == 1 else "Normal" for y in y_slice],
+            "ML Prob": np.round(y_proba, 4),
+            "Risk Score": rules_df["risk_score"],
+            "Risk Level": rules_df["risk_level"],
+            "Action": rules_df["recommended_action"],
+            "Triggered Rules": rules_df["triggered_rules_str"],
+        })
+    else:
+        rules_df = pd.DataFrame()
+        display_df = pd.DataFrame({
+            "Test Index": range(start_pos, end_pos),
+            "Actual": ["Fraud" if y == 1 else "Normal" for y in y_slice],
+            "ML Prob": np.round(y_proba, 4),
+            "ML Pred": ["Fraud" if y == 1 else "Normal" for y in y_pred],
+        })
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Replayed Transactions", len(display_df))
+    c2.metric("ML Alerts", int((y_pred == 1).sum()), f"thr={threshold:.3f}")
+    c3.metric("High/Critical Risk", int(rules_df["risk_level"].isin(["HIGH", "CRITICAL"]).sum()) if not rules_df.empty else 0)
+    c4.metric("Actual Fraud in Window", int(y_slice.sum()))
+
+    st.dataframe(display_df, use_container_width=True, hide_index=True)
+
+    # Prototype replay trend using REAL held-out test window data (no synthetic random trend)
+    if not test_raw_df.empty and "trans_date_trans_time" in test_raw_df.columns:
+        st.subheader("Held-Out Test Window Fraud Rate (Replay Data)")
+        trend_df = test_raw_df[["trans_date_trans_time", "isFraud"]].copy()
+        trend_df["date"] = pd.to_datetime(trend_df["trans_date_trans_time"]).dt.date
+        daily = trend_df.groupby("date")["isFraud"].agg(["mean", "count", "sum"]).reset_index()
+        daily.columns = ["Date", "Fraud Rate", "Transactions", "Fraud Count"]
+        fig = px.line(daily, x="Date", y="Fraud Rate", markers=True, title="Historical Test-Split Daily Fraud Rate (Prototype Replay — Not Live)")
+        st.plotly_chart(fig, use_container_width=True)
+
+    # Alerts expander (capped to top 5 highest risk for speed)
+    if not rules_df.empty:
+        alerts = rules_df[rules_df["risk_level"].isin(["HIGH", "CRITICAL"])].sort_values("risk_score", ascending=False).head(5)
+        st.subheader(f"Top Flagged Prototype Alerts ({len(alerts)} shown)")
+        for local_idx, alert in alerts.iterrows():
+            global_idx = start_pos + int(local_idx)
+            with st.expander(f"Alert: Test Index {global_idx} | Score {alert['risk_score']} ({alert['risk_level']}) | Action: {alert['recommended_action']}"):
+                col1, col2 = st.columns([1, 2])
+                with col1:
+                    st.write(f"**ML Probability:** `{alert['ml_probability']:.4f}`")
+                    st.write(f"**Actual Label:** `{'Fraud' if y_slice[int(local_idx)] == 1 else 'Normal'}`")
+                    st.write(f"**Triggered Rules:** {alert['triggered_rules_str']}")
+                with col2:
+                    try:
+                        render_shap_waterfall(model, X_test[:20], X_test[global_idx : global_idx + 1], figsize=(8, 3.8))
+                    except Exception as e:
+                        st.warning(f"SHAP unavailable: {e}")
+
+
+def page_rbi_security(test_raw_df, X_test, models, actor_user, role, audit_logger, rbac, tfa, limiter):
+    st.title("RBI Security & Compliance Monitoring")
+    st.warning(RBI_COMPLIANCE_DISCLAIMER)
+
+    mfa_ok = st.session_state.get("mfa_verified", False)
+    tab_2fa, tab_rbac, tab_mask, tab_rate, tab_audit, tab_rules = st.tabs([
+        "2FA Simulation",
+        "RBAC Access Control",
+        "Data Masking",
+        "Rate Limits",
+        "Audit Logs & Integrity",
+        "Hybrid Fraud Rules",
+    ])
+
+    # 1. 2FA Simulation
+    with tab_2fa:
+        st.subheader("Step-Up 2FA Simulation (Prototype TOTP)")
+        st.caption("Local HMAC-SHA256 6-digit OTP simulator with expiry, single-use replay prevention, and 3-attempt lockout. No external SMS/email gateway is connected.")
+        if mfa_ok:
+            st.success(f"Step-up 2FA is currently **VERIFIED** for `{actor_user}` (prototype session).")
+            if st.button("Reset 2FA Session"):
+                st.session_state["mfa_verified"] = False
+                audit_logger.log_event(actor_user, role, "2fa_session_reset", "auth_simulator", "SUCCESS")
+                st.rerun()
+        else:
+            st.info("Step-up 2FA is **NOT verified** in this session.")
+
+        if st.button("Generate Simulated OTP Challenge"):
+            ch = tfa.generate_challenge(actor_user, role)
+            if ch.get("locked"):
+                st.error(f"Account locked. Retry in {ch['retry_after_seconds']}s.")
+            else:
+                st.session_state["demo_otp_info"] = ch
+
+        otp_info = st.session_state.get("demo_otp_info")
+        if otp_info:
+            st.code(f"Simulated OTP (demo only): {otp_info['code']}  |  Window remaining: ~{otp_info['expires_in_seconds']}s")
+
+        otp_input = st.text_input("Enter 6-digit OTP", max_chars=6, key="rbi_otp_input")
+        if st.button("Verify Simulated OTP"):
+            ok_rl, rl_info = limiter.allow(actor_user, "2fa_verify", role)
+            if not ok_rl:
+                st.error(f"2FA rate limit exceeded. Retry in {rl_info['retry_after_seconds']}s.")
+            else:
+                ok_otp, msg_otp = tfa.verify_code(actor_user, otp_input, role)
+                if ok_otp:
+                    st.session_state["mfa_verified"] = True
+                    st.success(msg_otp)
+                else:
+                    st.error(msg_otp)
+
+    # 2. RBAC
+    with tab_rbac:
+        st.subheader("Role-Based Access Control (RBAC) Matrix")
+        all_perms = sorted({p for plist in PERMISSIONS.values() for p in plist})
+        matrix = []
+        for perm in all_perms:
+            row = {"Permission": perm}
+            for r in Role:
+                row[r.value] = "✅" if perm in PERMISSIONS[r.value] else "—"
+            matrix.append(row)
+        st.dataframe(pd.DataFrame(matrix), use_container_width=True, hide_index=True)
+
+        st.markdown("**Test Access Enforcement (logged to Audit Trail):**")
+        test_action = st.selectbox("Action to test as current role", all_perms, key="rbac_test_action")
+        if st.button("Check Permission"):
+            ok, msg = rbac.check_access(actor_user, role, test_action, "rbac_tester", mfa_ok)
+            if ok:
+                st.success(msg)
+            else:
+                st.error(msg)
+
+    # 3. Data Masking
+    with tab_mask:
+        st.subheader("PII & Account Data Masking")
+        if test_raw_df.empty:
+            st.info("Run preprocessing to preview transaction masking.")
+        else:
+            sample = test_raw_df.head(10)[
+                [c for c in ["tx_id", "trans_date_trans_time", "cc_num", "transaction_type", "channel", "amt", "balance_before", "balance_after"] if c in test_raw_df.columns]
+            ]
+            st.markdown("**Default Masked View (Least Privilege):**")
+            st.dataframe(mask_dataframe(sample, reveal_sensitive=False), use_container_width=True, hide_index=True)
+
+            if st.button("Request Unmasked View (Requires Role + 2FA + Rate Limit)"):
+                ok_perm, msg_perm = rbac.check_access(actor_user, role, "view_unmasked_pii", "masking_preview", mfa_ok)
+                if not ok_perm:
+                    st.error(msg_perm)
+                else:
+                    ok_rl, rl_info = limiter.allow(actor_user, "unmasked_pii_lookup", role)
+                    if not ok_rl:
+                        st.error(f"Unmasked lookup rate limit exceeded. Retry in {rl_info['retry_after_seconds']}s.")
+                    else:
+                        st.success("Unmasked view authorized (logged to tamper-evident audit trail).")
+                        st.dataframe(sample, use_container_width=True, hide_index=True)
+
+    # 4. Rate Limiting
+    with tab_rate:
+        st.subheader("Sliding-Window Rate Limiter")
+        st.dataframe(pd.DataFrame(limiter.status(actor_user)), use_container_width=True, hide_index=True)
+        burst_action = st.selectbox("Select action to simulate burst", list(DEFAULT_RATE_LIMITS.keys()), key="rl_burst_action")
+        if st.button("Send 1 Test Request"):
+            ok_rl, info = limiter.allow(actor_user, burst_action, role)
+            if ok_rl:
+                st.success(f"Allowed ({info['used']}/{info['limit']} used in {info['window_seconds']}s window).")
+            else:
+                st.error(f"RATE_LIMITED! Retry after {info['retry_after_seconds']}s (logged to audit trail).")
+
+    # 5. Audit Log & Integrity
+    with tab_audit:
+        st.subheader("Tamper-Evident Hash-Chained Audit Log")
+        col1, col2 = st.columns(2)
+        with col1:
+            if st.button("Verify Hash Chain Integrity"):
+                ok_int, cnt, msg_int = audit_logger.verify_integrity()
+                if ok_int:
+                    st.success(f"{msg_int}")
+                else:
+                    st.error(f"TAMPER DETECTED: {msg_int}")
+        with col2:
+            if st.button("Check Export Permission (RBAC + 2FA)"):
+                ok_exp, msg_exp = rbac.check_access(actor_user, role, "export_audit_logs", "audit_log.jsonl", mfa_ok)
+                if not ok_exp:
+                    st.error(msg_exp)
+                else:
+                    ok_rl, rl_info = limiter.allow(actor_user, "audit_export", role)
+                    if not ok_rl:
+                        st.error(f"Export rate limit exceeded. Retry in {rl_info['retry_after_seconds']}s.")
+                    else:
+                        raw_jsonl = "\n".join(json.dumps(r) for r in audit_logger.read_logs(500))
+                        st.download_button("Download Audit Log JSONL", raw_jsonl, file_name="audit_log_export.jsonl", mime="application/json")
+
+        logs = audit_logger.read_logs(limit=150)
+        if logs:
+            logs_df = pd.DataFrame(reversed(logs))
+            show_cols = [c for c in ["timestamp_utc", "actor_user", "actor_role", "action", "resource", "status", "prev_hash", "entry_hash"] if c in logs_df.columns]
+            st.dataframe(logs_df[show_cols], use_container_width=True, hide_index=True)
+        else:
+            st.info("No audit log entries recorded yet.")
+
+    # 6. Hybrid Rules Summary
+    with tab_rules:
+        st.subheader("Pre-Transaction Hybrid Fraud Rules")
+        rule_rows = [{"Rule ID": rid, "Description": info["description"], "Weight": info["weight"]} for rid, info in RULE_DEFINITIONS.items()]
+        st.dataframe(pd.DataFrame(rule_rows), use_container_width=True, hide_index=True)
+
+        if not test_raw_df.empty and "ensemble" in models:
+            m_dict = models["ensemble"]
+            _, probs, thr = predict_scores(m_dict["model"], X_test, m_dict)
+            bdf = evaluate_batch_rules(test_raw_df.reset_index(drop=True), probs, thr)
+            counts = bdf["risk_level"].value_counts().reset_index()
+            counts.columns = ["Risk Level", "Count"]
+            st.plotly_chart(px.bar(counts, x="Risk Level", y="Count", title="Risk Level Breakdown on Held-Out Test Split (Ensemble + Rules)"), use_container_width=True)
+
+
+# ---------------------------------------------------------------------------
+# Entry Point
+# ---------------------------------------------------------------------------
+
 def main():
-    """Main function for the dashboard."""
-    # Sidebar
-    st.sidebar.title("Financial Fraud Detection")
-    
-    # Load data
-    with st.sidebar.expander("Data", expanded=False):
-        if st.button("Load Data"):
-            with st.spinner("Loading data..."):
-                X_train, X_test, y_train, y_test, feature_names = load_data()
-                st.session_state["data_loaded"] = True
-                st.session_state["X_train"] = X_train
-                st.session_state["X_test"] = X_test
-                st.session_state["y_train"] = y_train
-                st.session_state["y_test"] = y_test
-                st.session_state["feature_names"] = feature_names
-                st.success("Data loaded successfully!")
-    
-    # Load models
-    with st.sidebar.expander("Models", expanded=False):
-        if st.button("Load Models"):
-            with st.spinner("Loading models..."):
-                models = load_models()
-                st.session_state["models_loaded"] = True
-                st.session_state["models"] = models
-                st.success(f"Loaded {len(models)} models successfully!")
-    
-    # Navigation
+    audit_logger, rbac, tfa, limiter = get_security_services()
+
+    st.sidebar.title("🛡️ Secure Fraud System")
+    st.sidebar.caption("Prototype (Not RBI-Approved)")
+
+    # Simulated Session Identity & RBAC Role
+    with st.sidebar.expander("Session & Role (Prototype RBAC)", expanded=True):
+        actor_user = st.text_input("Operator ID", value="demo_operator", key="actor_user_input")
+        role = st.selectbox("Active Role", [r.value for r in Role], index=3, key="active_role_select")
+        mfa_state = st.session_state.get("mfa_verified", False)
+        st.caption(f"2FA Simulation: {'✅ Verified' if mfa_state else '⚠️ Pending (required for sensitive actions)'}")
+
+    # Load data & models automatically (with manual refresh option)
+    try:
+        X_train, X_val, X_test, y_train, y_val, y_test, feature_names, split_summary, test_raw_df = load_data()
+        models, metrics_summary = load_models()
+    except Exception as e:
+        st.error(f"Failed to load processed data or models. Run `src/data/preprocess.py` and `src/models/train_model.py` first. Error: {e}")
+        return
+
+    with st.sidebar.expander("Artifacts Status", expanded=False):
+        st.write(f"Train/Val/Test: `{len(y_train)}` / `{len(y_val)}` / `{len(y_test)}`")
+        st.write(f"Models Loaded: `{len(models)}`")
+        if st.button("Reload Cache"):
+            st.cache_data.clear()
+            st.cache_resource.clear()
+            st.rerun()
+
     page = st.sidebar.selectbox(
         "Navigation",
-        ["Home", "Model Performance", "Transaction Explanation", "Live Monitoring"]
+        [
+            "Home",
+            "Model Performance",
+            "Transaction Explanation",
+            "Monitoring Prototype (Replay)",
+            "RBI Security & Compliance Monitoring",
+        ],
     )
-    
-    # Home page
+
     if page == "Home":
-        st.title("Financial Fraud Detection Dashboard")
-        st.write("""
-        This dashboard provides tools for detecting and explaining fraudulent financial transactions.
-        
-        ### Features:
-        - **Model Performance**: Evaluate and compare different fraud detection models
-        - **Transaction Explanation**: Understand why a transaction was flagged as fraudulent
-        - **Live Monitoring**: Monitor incoming transactions in real-time
-        
-        ### Getting Started:
-        1. Load the data using the button in the sidebar
-        2. Load the trained models using the button in the sidebar
-        3. Navigate to the different pages using the sidebar
-        """)
-        
-        # Display project info
-        st.subheader("Project Information")
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            st.info("""
-            **Dataset**: Synthetic Financial Transactions
-            
-            **Models**:
-            - Random Forest
-            - XGBoost
-            - LightGBM
-            - Ensemble
-            
-            **Explainability**:
-            - SHAP (SHapley Additive exPlanations)
-            - LIME (Local Interpretable Model-agnostic Explanations)
-            """)
-        
-        with col2:
-            st.info("""
-            **Performance Targets**:
-            - F1-score: ~0.92
-            - AUC-ROC: ~0.96
-            
-            **Features**:
-            - Transaction-based features
-            - Customer behavioral patterns
-            - Merchant risk profiles
-            """)
-        
-        # Check if data is loaded
-        if "data_loaded" in st.session_state and st.session_state["data_loaded"]:
-            # Display data info
-            X_train = st.session_state["X_train"]
-            X_test = st.session_state["X_test"]
-            y_train = st.session_state["y_train"]
-            y_test = st.session_state["y_test"]
-            
-            st.subheader("Data Overview")
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Training Samples", f"{X_train.shape[0]:,}")
-            col2.metric("Test Samples", f"{X_test.shape[0]:,}")
-            col3.metric("Features", f"{X_train.shape[1]:,}")
-            
-            # Display class distribution
-            st.subheader("Class Distribution")
-            fig, ax = plt.subplots(1, 2, figsize=(12, 5))
-            
-            # Training set
-            train_counts = np.bincount(y_train)
-            ax[0].bar(["Normal", "Fraud"], train_counts)
-            ax[0].set_title("Training Set")
-            for i, count in enumerate(train_counts):
-                ax[0].text(i, count + 10, f"{count:,}", ha="center")
-            
-            # Test set
-            test_counts = np.bincount(y_test)
-            ax[1].bar(["Normal", "Fraud"], test_counts)
-            ax[1].set_title("Test Set")
-            for i, count in enumerate(test_counts):
-                ax[1].text(i, count + 10, f"{count:,}", ha="center")
-            
-            st.pyplot(fig)
-    
-    # Model Performance page
+        page_home(X_train, X_val, X_test, y_train, y_val, y_test, split_summary, metrics_summary, test_raw_df)
     elif page == "Model Performance":
-        st.title("Model Performance")
-        
-        # Check if data and models are loaded
-        if not ("data_loaded" in st.session_state and st.session_state["data_loaded"]):
-            st.warning("Please load the data first.")
-            return
-        
-        if not ("models_loaded" in st.session_state and st.session_state["models_loaded"]):
-            st.warning("Please load the models first.")
-            return
-        
-        # Get data and models
-        X_test = st.session_state["X_test"]
-        y_test = st.session_state["y_test"]
-        feature_names = st.session_state["feature_names"]
-        models = st.session_state["models"]
-        
-        # Select model
-        model_name = st.selectbox("Select Model", list(models.keys()))
-        model_dict = models[model_name]
-        model = model_dict["model"]
-        
-        # Make predictions
-        y_pred, y_pred_proba = make_predictions(model, X_test, model_dict)
-        
-        # Display metrics
-        st.subheader("Performance Metrics")
-        metrics = create_metrics(y_test, y_pred, y_pred_proba)
-        
-        # Display confusion matrix
-        st.subheader("Confusion Matrix")
-        confusion_matrix_fig = create_interactive_confusion_matrix(y_test, y_pred, model_name)
-        st.plotly_chart(confusion_matrix_fig)
-        
-        # Display ROC curve and PR curve
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            st.subheader("ROC Curve")
-            roc_curve_fig = create_interactive_roc_curve(y_test, y_pred_proba, model_name)
-            st.plotly_chart(roc_curve_fig)
-        
-        with col2:
-            st.subheader("Precision-Recall Curve")
-            pr_curve_fig = create_interactive_precision_recall_curve(y_test, y_pred_proba, model_name)
-            st.plotly_chart(pr_curve_fig)
-        
-        # Display feature importance
-        st.subheader("Feature Importance")
-        
-        if hasattr(model, "feature_importances_"):
-            importances = model.feature_importances_
-            feature_importance_fig = create_interactive_feature_importance(
-                feature_names, importances, model_name
-            )
-            st.plotly_chart(feature_importance_fig)
-        elif hasattr(model, "coef_"):
-            importances = np.abs(model.coef_[0])
-            feature_importance_fig = create_interactive_feature_importance(
-                feature_names, importances, model_name
-            )
-            st.plotly_chart(feature_importance_fig)
-        elif isinstance(model, dict) and "models" in model:
-            # Use the first model in the ensemble
-            if hasattr(model["models"][0], "feature_importances_"):
-                importances = model["models"][0].feature_importances_
-                feature_importance_fig = create_interactive_feature_importance(
-                    feature_names, importances, f"{model_name} (First Model)"
-                )
-                st.plotly_chart(feature_importance_fig)
-        else:
-            st.info("Feature importance not available for this model.")
-        
-        # SHAP explanation
-        st.subheader("SHAP Summary")
-        
-        if st.button("Generate SHAP Summary"):
-            with st.spinner("Generating SHAP summary..."):
-                try:
-                    # Use a subset of test data for SHAP
-                    sample_indices = np.random.choice(X_test.shape[0], min(100, X_test.shape[0]), replace=False)
-                    X_sample = X_test[sample_indices]
-                    
-                    # Create SHAP explainer based on model type
-                    if isinstance(model, dict) and "models" in model:
-                        # Use the first model in the ensemble
-                        model_for_shap = model["models"][0]
-                    else:
-                        model_for_shap = model
-                    
-                    if hasattr(model_for_shap, 'predict_proba'):
-                        # For scikit-learn models
-                        explainer = shap.Explainer(model_for_shap.predict_proba, X_sample[:10])
-                        shap_values = explainer(X_sample)
-                        
-                        # Plot SHAP summary
-                        fig, ax = plt.subplots(figsize=(10, 8))
-                        shap.summary_plot(shap_values[:, :, 1], X_sample, feature_names=feature_names, show=False)
-                        st.pyplot(fig)
-                    elif str(type(model_for_shap)).endswith("xgboost.sklearn.XGBClassifier'>"):
-                        # For XGBoost models
-                        explainer = shap.TreeExplainer(model_for_shap)
-                        shap_values = explainer(X_sample)
-                        
-                        # Plot SHAP summary
-                        fig, ax = plt.subplots(figsize=(10, 8))
-                        shap.summary_plot(shap_values, X_sample, feature_names=feature_names, show=False)
-                        st.pyplot(fig)
-                    else:
-                        # Fallback approach
-                        st.warning("Using fallback SHAP explanation method")
-                        explainer = shap.Explainer(model_for_shap, X_sample[:10])
-                        shap_values = explainer(X_sample)
-                        
-                        # Plot SHAP summary
-                        fig, ax = plt.subplots(figsize=(10, 8))
-                        shap.summary_plot(shap_values, X_sample, feature_names=feature_names, show=False)
-                        st.pyplot(fig)
-                except Exception as e:
-                    st.error(f"Error generating SHAP summary: {str(e)}")
-                    
-                    # Display feature importance as fallback
-                    if hasattr(model_for_shap, 'feature_importances_'):
-                        st.info("Displaying feature importance instead")
-                        importances = model_for_shap.feature_importances_
-                        feature_imp = pd.DataFrame({
-                            'Feature': feature_names,
-                            'Importance': importances
-                        }).sort_values('Importance', ascending=False)
-                        
-                        st.bar_chart(feature_imp.set_index('Feature'))
-    
-    # Transaction Explanation page
+        page_model_performance(X_test, y_test, feature_names, models, metrics_summary, actor_user, role, rbac)
     elif page == "Transaction Explanation":
-        st.title("Transaction Explanation")
-        
-        # Check if data and models are loaded
-        if not ("data_loaded" in st.session_state and st.session_state["data_loaded"]):
-            st.warning("Please load the data first.")
-            return
-        
-        if not ("models_loaded" in st.session_state and st.session_state["models_loaded"]):
-            st.warning("Please load the models first.")
-            return
-        
-        # Get data and models
-        X_test = st.session_state["X_test"]
-        y_test = st.session_state["y_test"]
-        feature_names = st.session_state["feature_names"]
-        models = st.session_state["models"]
-        
-        # Select model
-        model_name = st.selectbox("Select Model", list(models.keys()))
-        model_dict = models[model_name]
-        model = model_dict["model"]
-        
-        # Make predictions
-        y_pred, y_pred_proba = make_predictions(model, X_test, model_dict)
-        
-        # Find interesting transactions
-        fraud_indices = np.where((y_test == 1) & (y_pred == 1))[0]  # True positives
-        normal_indices = np.where((y_test == 0) & (y_pred == 0))[0]  # True negatives
-        false_pos_indices = np.where((y_test == 0) & (y_pred == 1))[0]  # False positives
-        false_neg_indices = np.where((y_test == 1) & (y_pred == 0))[0]  # False negatives
-        
-        # Select transaction type
-        transaction_type = st.selectbox(
-            "Select Transaction Type",
-            ["Fraudulent (True Positive)", "Normal (True Negative)", 
-             "False Alarm (False Positive)", "Missed Fraud (False Negative)"]
-        )
-        
-        if transaction_type == "Fraudulent (True Positive)":
-            if len(fraud_indices) == 0:
-                st.warning("No fraudulent transactions correctly identified.")
-                return
-            transaction_idx = st.selectbox("Select Transaction", fraud_indices)
-        elif transaction_type == "Normal (True Negative)":
-            if len(normal_indices) == 0:
-                st.warning("No normal transactions correctly identified.")
-                return
-            transaction_idx = st.selectbox("Select Transaction", normal_indices)
-        elif transaction_type == "False Alarm (False Positive)":
-            if len(false_pos_indices) == 0:
-                st.warning("No false alarms found.")
-                return
-            transaction_idx = st.selectbox("Select Transaction", false_pos_indices)
-        else:  # "Missed Fraud (False Negative)"
-            if len(false_neg_indices) == 0:
-                st.warning("No missed frauds found.")
-                return
-            transaction_idx = st.selectbox("Select Transaction", false_neg_indices)
-        
-        # Explain the transaction
-        explain_transaction(model, X_test, feature_names, transaction_idx)
-    
-    # Live Monitoring page
-    elif page == "Live Monitoring":
-        st.title("Live Monitoring")
-        
-        # Check if data and models are loaded
-        if not ("data_loaded" in st.session_state and st.session_state["data_loaded"]):
-            st.warning("Please load the data first.")
-            return
-        
-        if not ("models_loaded" in st.session_state and st.session_state["models_loaded"]):
-            st.warning("Please load the models first.")
-            return
-        
-        # Get data and models
-        X_test = st.session_state["X_test"]
-        y_test = st.session_state["y_test"]
-        feature_names = st.session_state["feature_names"]
-        models = st.session_state["models"]
-        
-        # Select model
-        model_name = st.selectbox("Select Model", list(models.keys()))
-        model_dict = models[model_name]
-        model = model_dict["model"]
-        
-        # Simulate live monitoring
-        st.subheader("Simulated Transaction Stream")
-        st.write("This section simulates a stream of incoming transactions.")
-        
-        # Number of transactions to simulate
-        n_transactions = st.slider("Number of Transactions", 10, 100, 20)
-        
-        # Randomly select transactions from test set
-        transaction_indices = np.random.choice(X_test.shape[0], n_transactions, replace=False)
-        X_sample = X_test[transaction_indices]
-        y_sample = y_test[transaction_indices]
-        
-        # Make predictions
-        y_pred, y_pred_proba = make_predictions(model, X_sample, model_dict)
-        
-        # Create DataFrame for display
-        transactions_df = pd.DataFrame({
-            "Transaction ID": transaction_indices,
-            "Actual": ["Fraud" if y == 1 else "Normal" for y in y_sample],
-            "Predicted": ["Fraud" if y == 1 else "Normal" for y in y_pred],
-            "Fraud Probability": y_pred_proba,
-            "Correct": y_sample == y_pred
-        })
-        
-        # Display transactions
-        st.dataframe(transactions_df)
-        
-        # Display fraud alerts
-        st.subheader("Fraud Alerts")
-        
-        # Filter for predicted fraud
-        fraud_alerts = transactions_df[transactions_df["Predicted"] == "Fraud"]
-        
-        if len(fraud_alerts) == 0:
-            st.info("No fraud alerts detected.")
-        else:
-            st.warning(f"{len(fraud_alerts)} potential fraud transactions detected!")
-            
-            # Display alerts
-            for i, (_, alert) in enumerate(fraud_alerts.iterrows()):
-                with st.expander(f"Alert {i+1}: Transaction {alert['Transaction ID']}"):
-                    col1, col2 = st.columns(2)
-                    
-                    with col1:
-                        st.write(f"**Transaction ID:** {alert['Transaction ID']}")
-                        st.write(f"**Fraud Probability:** {alert['Fraud Probability']:.4f}")
-                        st.write(f"**Actual Class:** {alert['Actual']}")
-                        
-                        if alert["Correct"]:
-                            st.success("Correct prediction!")
-                        else:
-                            st.error("False alarm!")
-                    
-                    with col2:
-                        # Explain the transaction
-                        transaction_idx = alert["Transaction ID"]
-                        transaction = X_test[transaction_idx:transaction_idx+1]
-                        
-                        # Create SHAP explainer with proper handling for different model types
-                        try:
-                            model_for_shap = model["models"][0] if isinstance(model, dict) and "models" in model else model
-                            model_type = str(type(model_for_shap))
-                            if model_type.endswith("xgboost.sklearn.XGBClassifier'>") or model_type.endswith("lightgbm.sklearn.LGBMClassifier'>"):
-                                explainer = shap.TreeExplainer(model_for_shap)
-                            elif hasattr(model_for_shap, "predict_proba"):
-                                explainer = shap.Explainer(model_for_shap.predict_proba, X_test[:10])
-                            else:
-                                explainer = shap.Explainer(model_for_shap, X_test[:10])
+        page_transaction_explanation(X_test, y_test, feature_names, models, test_raw_df, actor_user, role, rbac, limiter)
+    elif page == "Monitoring Prototype (Replay)":
+        page_monitoring_prototype(X_test, y_test, models, test_raw_df, actor_user, role, rbac, limiter)
+    elif page == "RBI Security & Compliance Monitoring":
+        page_rbi_security(test_raw_df, X_test, models, actor_user, role, audit_logger, rbac, tfa, limiter)
 
-                            # Calculate SHAP values
-                            shap_values = explainer(transaction)
-                            sv = shap_values[0, :, 1] if len(shap_values.values.shape) == 3 else shap_values[0]
-
-                            # Plot SHAP values
-                            fig, ax = plt.subplots(figsize=(8, 4))
-                            shap.plots.waterfall(sv, show=False)
-                            st.pyplot(fig)
-                            plt.close(fig)
-                        except Exception as e:
-                            st.warning(f"Could not generate SHAP plot: {str(e)}")
-        
-        # Display monitoring metrics
-        st.subheader("Monitoring Metrics")
-        
-        col1, col2, col3, col4 = st.columns(4)
-        
-        # Calculate metrics
-        total = len(transactions_df)
-        fraud_count = len(fraud_alerts)
-        fraud_rate = fraud_count / total if total > 0 else 0
-        true_fraud = len(transactions_df[(transactions_df["Predicted"] == "Fraud") & 
-                                        (transactions_df["Actual"] == "Fraud")])
-        false_alarms = len(transactions_df[(transactions_df["Predicted"] == "Fraud") & 
-                                          (transactions_df["Actual"] == "Normal")])
-        
-        col1.metric("Total Transactions", total)
-        col2.metric("Fraud Alerts", fraud_count)
-        col3.metric("Fraud Rate", f"{fraud_rate:.2%}")
-        col4.metric("False Alarms", false_alarms)
-        
-        # Plot fraud rate over time (simulated)
-        st.subheader("Fraud Rate Over Time")
-        
-        # Generate simulated data
-        dates = pd.date_range(end=pd.Timestamp.now(), periods=30, freq="D")
-        fraud_rates = np.random.uniform(0.01, 0.05, size=30)
-        
-        # Create plot
-        fig = px.line(
-            x=dates, y=fraud_rates,
-            labels={"x": "Date", "y": "Fraud Rate"},
-            title="Fraud Rate Trend (Simulated)"
-        )
-        
-        st.plotly_chart(fig)
 
 if __name__ == "__main__":
     main()

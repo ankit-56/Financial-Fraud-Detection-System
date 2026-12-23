@@ -1,0 +1,78 @@
+{
+  "split_method": "chronological_temporal",
+  "train_ratio": 0.6,
+  "val_ratio": 0.2,
+  "test_ratio": 0.2,
+  "total_rows": 6000,
+  "num_features": 43,
+  "numerical_features": [
+    "amt",
+    "balance_before",
+    "hour",
+    "day",
+    "day_of_week",
+    "month",
+    "is_night_tx",
+    "is_deposit",
+    "is_withdrawal",
+    "is_transfer",
+    "is_payment",
+    "is_outflow",
+    "signed_amt",
+    "prior_tx_count",
+    "prior_amt_mean",
+    "prior_amt_std",
+    "prior_amt_max",
+    "amt_to_avg_ratio",
+    "amt_zscore",
+    "is_high_value",
+    "prior_deposit_count",
+    "prior_withdrawal_count",
+    "prior_deposit_total",
+    "prior_withdrawal_total",
+    "prior_deposit_to_withdrawal_ratio",
+    "withdrawal_after_deposit_hours",
+    "balance_drain_ratio",
+    "is_rapid_drain",
+    "time_diff_hours",
+    "acct_age_hours",
+    "tx_count_1h",
+    "tx_count_24h",
+    "prior_outflow_count_24h",
+    "prior_outflow_amt_24h",
+    "amt_to_24h_avg_ratio",
+    "is_new_merchant_for_acct",
+    "is_new_channel_for_acct",
+    "merchant_prior_tx_count",
+    "category_prior_tx_count"
+  ],
+  "categorical_features": [
+    "transaction_type",
+    "channel",
+    "merchant",
+    "category"
+  ],
+  "splits": {
+    "train": {
+      "rows": 3600,
+      "fraud": 124,
+      "fraud_rate": 0.034444444444444444,
+      "start_time": "2023-01-01 00:43:00",
+      "end_time": "2023-02-14 02:09:00"
+    },
+    "val": {
+      "rows": 1200,
+      "fraud": 43,
+      "fraud_rate": 0.035833333333333335,
+      "start_time": "2023-02-14 03:04:00",
+      "end_time": "2023-02-27 19:23:00"
+    },
+    "test": {
+      "rows": 1200,
+      "fraud": 43,
+      "fraud_rate": 0.035833333333333335,
+      "start_time": "2023-02-27 19:36:00",
+      "end_time": "2023-03-13 22:32:00"
+    }
+  }
+}
